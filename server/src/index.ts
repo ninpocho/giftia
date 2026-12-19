@@ -1,20 +1,37 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { toJson } from '@bufbuild/protobuf';
-import { createClient, type Interceptor } from '@connectrpc/connect';
+import { create, toJson } from '@bufbuild/protobuf';
+import { timestampFromDate } from '@bufbuild/protobuf/wkt';
+import { ConnectError, createClient, type Interceptor } from '@connectrpc/connect';
 import { createConnectTransport } from '@connectrpc/connect-node';
 import { serve } from '@hono/node-server';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { Hono } from 'hono';
 import { streamSSE } from 'hono/streaming';
 import {
+  ApprovalActionType,
+  ApprovalActor,
+  CancelMandateResponseSchema,
+  CodeTaskSpecSchema,
+  CreateMandateResponseSchema,
+  ExecutionStage,
+  GetFocusAndBudgetResponseSchema,
+  GetMandateResponseSchema,
   InboxService,
+  ListMandateEventsResponseSchema,
   ListMandatesResponseSchema,
   ListRunnersResponseSchema,
+  ListTriageInboxResponseSchema,
+  MandateArtifactHeaderSchema,
   MandateControlService,
   MandateEventRecordSchema,
+  MandateSchema,
   RadarService,
+  RoleAssignmentSchema,
+  SubmitApprovalActionResponseSchema,
+  TrustLevel,
 } from 'yezelhlev';
 
 const PORT = Number(process.env.GIFTIA_PORT ?? 3001);
@@ -38,16 +55,120 @@ export const radarClient = createClient(RadarService, transport);
 
 const app = new Hono();
 
+app.onError((err, c) => {
+  if (err instanceof ConnectError) {
+    return c.json({ error: err.rawMessage || err.message, code: err.code }, 502);
+  }
+  return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
+});
+
 app.get('/healthz', (c) => c.json({ ok: true, ordoBaseUrl: ORDO_BASE_URL }));
 
+// --- Runners & OCO Budget ---
 app.get('/api/runners', async (c) => {
   const res = await mandateControlClient.listRunners({ onlineOnly: false });
   return c.json(toJson(ListRunnersResponseSchema, res));
 });
 
+app.get('/api/budget', async (c) => {
+  const res = await radarClient.getFocusAndBudget({});
+  return c.json(toJson(GetFocusAndBudgetResponseSchema, res));
+});
+
+// --- Mandates: List, Submit CodeTask, Detail, Cancel, Live SSE ---
 app.get('/api/mandates', async (c) => {
   const res = await mandateControlClient.listMandates({ limit: 50 });
   return c.json(toJson(ListMandatesResponseSchema, res));
+});
+
+interface CreateCodeTaskBody {
+  repoUrl: string;
+  baseRef?: string;
+  goalSummary: string;
+  allowPrCreation?: boolean;
+  coderProfile?: string;
+  reviewerProfile?: string;
+  maxRounds?: number;
+  maxWallSeconds?: number;
+  verificationCommands?: string[];
+  requiredCapabilities?: string[];
+}
+
+app.post('/api/mandates', async (c) => {
+  const body = (await c.req.json()) as CreateCodeTaskBody;
+  if (!body.repoUrl?.trim() || !body.goalSummary?.trim()) {
+    return c.json({ error: 'repoUrl and goalSummary are required' }, 400);
+  }
+
+  const coderProfile = body.coderProfile?.trim() || 'agy:helium';
+  const reviewerProfile = body.reviewerProfile?.trim() || 'agy:neon';
+
+  // Infer required harness capabilities if caller didn't override them
+  const derivedCaps = new Set<string>(body.requiredCapabilities ?? []);
+  if (derivedCaps.size === 0) {
+    for (const prof of [coderProfile, reviewerProfile]) {
+      const harness = prof.split(':')[0]?.trim().toLowerCase();
+      if (harness) derivedCaps.add(`harness.${harness}`);
+    }
+  }
+
+  const mandateId = crypto.randomUUID();
+  const mandate = create(MandateSchema, {
+    mandateId,
+    stage: ExecutionStage.COMMIT,
+    requiredCapabilities: [...derivedCaps],
+    minTrustLevel: TrustLevel.VERIFIED,
+    budgetCap: {
+      maxCostUsd: 2.0,
+      maxWallSeconds: Math.max(30, Number(body.maxWallSeconds ?? 600)),
+    },
+    createdAt: timestampFromDate(new Date()),
+    spec: {
+      case: 'codeTask',
+      value: create(CodeTaskSpecSchema, {
+        repoUrl: body.repoUrl.trim(),
+        baseRef: body.baseRef?.trim() || 'master',
+        goalSummary: body.goalSummary.trim(),
+        allowPrCreation: body.allowPrCreation ?? true,
+        roleAssignments: [
+          create(RoleAssignmentSchema, { role: 'coder', agentProfile: coderProfile }),
+          create(RoleAssignmentSchema, { role: 'reviewer', agentProfile: reviewerProfile }),
+        ],
+        maxRounds: Math.min(10, Math.max(1, Number(body.maxRounds ?? 3))),
+        verificationCommands: (body.verificationCommands ?? [])
+          .map((s) => s.trim())
+          .filter(Boolean),
+      }),
+    },
+  });
+
+  const res = await mandateControlClient.createMandate({
+    idempotencyKey: `web-${mandateId}`,
+    mandate,
+  });
+  return c.json(toJson(CreateMandateResponseSchema, res), 201);
+});
+
+app.get('/api/mandates/:id', async (c) => {
+  const mandateId = c.req.param('id');
+  const [mRes, eRes] = await Promise.all([
+    mandateControlClient.getMandate({ mandateId }),
+    mandateControlClient.listMandateEvents({ mandateId, afterSeq: 0n, limit: 200 }),
+  ]);
+  return c.json({
+    mandate: toJson(GetMandateResponseSchema, mRes),
+    events: toJson(ListMandateEventsResponseSchema, eRes),
+  });
+});
+
+app.post('/api/mandates/:id/cancel', async (c) => {
+  const mandateId = c.req.param('id');
+  const body = (await c.req.json().catch(() => ({}))) as { reason?: string };
+  const res = await mandateControlClient.cancelMandate({
+    mandateId,
+    reason: body.reason || 'Cancelled via giftia web UI',
+  });
+  return c.json(toJson(CancelMandateResponseSchema, res));
 });
 
 app.get('/api/mandates/:id/events', (c) => {
@@ -68,6 +189,56 @@ app.get('/api/mandates/:id/events', (c) => {
       }
     }
   });
+});
+
+// --- Triage Inbox & Approval ---
+app.get('/api/triage', async (c) => {
+  const res = await inboxClient.listTriageInbox({ limit: 50 });
+  return c.json(toJson(ListTriageInboxResponseSchema, res));
+});
+
+const ACTION_MAP: Record<string, ApprovalActionType> = {
+  APPROVE_COMMIT: ApprovalActionType.APPROVE_COMMIT,
+  APPROVE_DEEP_DIVE: ApprovalActionType.APPROVE_DEEP_DIVE,
+  ARCHIVE: ApprovalActionType.ARCHIVE,
+  DISMISS_NOISE: ApprovalActionType.DISMISS_NOISE,
+  REJECT: ApprovalActionType.REJECT,
+};
+
+app.post('/api/triage/:id/approve', async (c) => {
+  const triageId = c.req.param('id');
+  const body = (await c.req.json()) as { action: string; note?: string; idempotencyKey?: string };
+  const actionEnum = ACTION_MAP[body.action];
+  if (!actionEnum) {
+    return c.json({ error: `unsupported approval action '${body.action}'` }, 400);
+  }
+  const res = await inboxClient.submitApprovalAction({
+    triageId,
+    idempotencyKey: body.idempotencyKey || `web-approve-${triageId}-${Date.now()}`,
+    action: actionEnum,
+    actor: ApprovalActor.WEB_OWNER,
+    note: body.note?.trim() || undefined,
+    decidedAt: timestampFromDate(new Date()),
+  });
+  return c.json(toJson(SubmitApprovalActionResponseSchema, res));
+});
+
+// --- Mandate Artifact Reader (Diff / Review Report from ordo Spool) ---
+app.get('/api/artifacts/:spoolId', async (c) => {
+  const spoolId = c.req.param('spoolId');
+  let headerJson: unknown = null;
+  const chunks: Uint8Array[] = [];
+
+  for await (const frame of mandateControlClient.downloadMandateArtifact({ spoolId })) {
+    if (frame.payload.case === 'header') {
+      headerJson = toJson(MandateArtifactHeaderSchema, frame.payload.value);
+    } else if (frame.payload.case === 'chunk') {
+      chunks.push(frame.payload.value);
+    }
+  }
+
+  const content = Buffer.concat(chunks).toString('utf8');
+  return c.json({ header: headerJson, content });
 });
 
 // Serve built React SPA from ../web/dist in single-process production mode.
