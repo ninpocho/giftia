@@ -16,8 +16,10 @@ import {
   CancelMandateResponseSchema,
   CodeTaskSpecSchema,
   CreateMandateResponseSchema,
+  EmailReplyCommandSchema,
   ExecutionStage,
   GetFocusAndBudgetResponseSchema,
+  GetLatestDigestResponseSchema,
   GetMandateResponseSchema,
   InboxService,
   ListMandateEventsResponseSchema,
@@ -30,13 +32,28 @@ import {
   MandateSchema,
   RadarService,
   RoleAssignmentSchema,
+  RouteEmailReplyResponseSchema,
   SubmitApprovalActionResponseSchema,
   TrustLevel,
 } from 'yezelhlev';
+import {
+  createEmailAdapterFromEnv,
+  type DigestJsonShape,
+  InboundSecurityError,
+  renderDigestEmail,
+  verifyAndParseInboundEmail,
+} from './email.js';
 
 const PORT = Number(process.env.GIFTIA_PORT ?? 3001);
 const ORDO_BASE_URL = process.env.ORDO_BASE_URL ?? 'http://127.0.0.1:8080';
 const ORDO_TOKEN = process.env.ORDO_TOKEN ?? 'dev-giftia-token';
+const OWNER_EMAIL_ALLOWLIST = (process.env.OWNER_EMAIL_ALLOWLIST ?? 'owner@ninpocho.local')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+const EMAIL_INBOUND_SECRET = process.env.EMAIL_INBOUND_SECRET ?? 'dev-email-hmac-secret';
+const EMAIL_REPLY_DOMAIN = process.env.EMAIL_REPLY_DOMAIN?.trim() || undefined;
+const emailAdapter = createEmailAdapterFromEnv();
 
 const authInterceptor: Interceptor = (next) => async (req) => {
   req.header.set('Authorization', `Bearer ${ORDO_TOKEN}`);
@@ -56,6 +73,9 @@ export const radarClient = createClient(RadarService, transport);
 const app = new Hono();
 
 app.onError((err, c) => {
+  if (err instanceof InboundSecurityError) {
+    return c.json({ error: err.message }, err.statusCode);
+  }
   if (err instanceof ConnectError) {
     return c.json({ error: err.rawMessage || err.message, code: err.code }, 502);
   }
@@ -239,6 +259,85 @@ app.get('/api/artifacts/:spoolId', async (c) => {
 
   const content = Buffer.concat(chunks).toString('utf8');
   return c.json({ header: headerJson, content });
+});
+
+// --- Email Digest Sending & HMAC-Guarded Inbound Reply Routing ---
+app.post('/api/email/digest/send', async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { to?: string };
+  const recipient = body.to?.trim() || OWNER_EMAIL_ALLOWLIST[0];
+  if (!recipient) {
+    return c.json({ error: 'no recipient configured in body.to or OWNER_EMAIL_ALLOWLIST' }, 400);
+  }
+
+  const digestRes = await inboxClient.getLatestDigest({});
+  const digestJson = toJson(GetLatestDigestResponseSchema, digestRes) as {
+    digest?: DigestJsonShape;
+  };
+  if (!digestJson.digest) {
+    return c.json({ error: 'ordo returned empty digest payload' }, 502);
+  }
+
+  const email = renderDigestEmail(digestJson.digest, recipient, EMAIL_REPLY_DOMAIN);
+  const sent = await emailAdapter.send(email);
+  return c.json({
+    sent,
+    digestId: digestJson.digest.digestId,
+    itemCount: digestJson.digest.items?.length ?? 0,
+    replyCodes: (digestJson.digest.emailCallbacks ?? []).map((cb) => cb.replyCode),
+  });
+});
+
+app.post('/api/email/inbound', async (c) => {
+  const rawBody = await c.req.text();
+  const signature = c.req.header('x-giftia-signature');
+
+  const verified = verifyAndParseInboundEmail(rawBody, signature, {
+    hmacSecret: EMAIL_INBOUND_SECRET,
+    ownerAllowlist: OWNER_EMAIL_ALLOWLIST,
+  });
+
+  const routeRes = await inboxClient.routeEmailReply({
+    idempotencyKey: verified.messageId,
+    digestId: verified.digestId,
+    senderAddress: verified.senderAddress,
+    dkimSpfVerified: true,
+    commands: verified.commands.map((cmd) =>
+      create(EmailReplyCommandSchema, {
+        replyCode: cmd.replyCode,
+        action: cmd.action,
+        note: cmd.note,
+      }),
+    ),
+    receivedAt: timestampFromDate(verified.receivedAt),
+  });
+
+  const jsonResult = toJson(RouteEmailReplyResponseSchema, routeRes) as {
+    results?: Array<{
+      triageId: string;
+      newStatus: string;
+      spawnedMandateIds?: string[];
+    }>;
+  };
+
+  if (process.env.EMAIL_SEND_ACK !== 'false') {
+    const summaryLines = (jsonResult.results ?? []).map(
+      (r) =>
+        `- triage=${r.triageId.slice(0, 8)} -> ${r.newStatus}` +
+        (r.spawnedMandateIds?.length ? ` (spawned: ${r.spawnedMandateIds.join(', ')})` : ''),
+    );
+    await emailAdapter.send({
+      to: verified.senderAddress,
+      subject: `[ninpocho] Reply processed (${verified.commands.length} command(s))`,
+      text: `Processed your reply for digest ${verified.digestId}:\n\n${summaryLines.join('\n')}`,
+      html: `<p>Processed your reply for digest <code>${verified.digestId}</code>:</p><pre>${summaryLines.join('\n')}</pre>`,
+    });
+  }
+
+  return c.json({
+    digestId: verified.digestId,
+    idempotencyKey: verified.messageId,
+    result: jsonResult,
+  });
 });
 
 // Serve built React SPA from ../web/dist in single-process production mode.
