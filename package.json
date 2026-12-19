@@ -1,0 +1,12 @@
+{
+  "name": "giftia-workspace",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.21.0",
+  "scripts": {
+    "build": "pnpm --filter @giftia/web build && pnpm --filter @giftia/server build",
+    "typecheck": "pnpm --filter @giftia/web typecheck && pnpm --filter @giftia/server typecheck",
+    "start": "pnpm --filter @giftia/server start"
+  }
+}
