@@ -1,13 +1,21 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { toJson } from '@bufbuild/protobuf';
 import { createClient, type Interceptor } from '@connectrpc/connect';
 import { createConnectTransport } from '@connectrpc/connect-node';
 import { serve } from '@hono/node-server';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { Hono } from 'hono';
 import { streamSSE } from 'hono/streaming';
-import { InboxService, MandateControlService, RadarService } from 'yezelhlev';
+import {
+  InboxService,
+  ListMandatesResponseSchema,
+  ListRunnersResponseSchema,
+  MandateControlService,
+  MandateEventRecordSchema,
+  RadarService,
+} from 'yezelhlev';
 
 const PORT = Number(process.env.GIFTIA_PORT ?? 3001);
 const ORDO_BASE_URL = process.env.ORDO_BASE_URL ?? 'http://127.0.0.1:8080';
@@ -34,12 +42,12 @@ app.get('/healthz', (c) => c.json({ ok: true, ordoBaseUrl: ORDO_BASE_URL }));
 
 app.get('/api/runners', async (c) => {
   const res = await mandateControlClient.listRunners({ onlineOnly: false });
-  return c.json({ runners: res.runners });
+  return c.json(toJson(ListRunnersResponseSchema, res));
 });
 
 app.get('/api/mandates', async (c) => {
   const res = await mandateControlClient.listMandates({ limit: 50 });
-  return c.json({ records: res.records, nextCursor: res.nextCursor ?? null });
+  return c.json(toJson(ListMandatesResponseSchema, res));
 });
 
 app.get('/api/mandates/:id/events', (c) => {
@@ -55,9 +63,7 @@ app.get('/api/mandates/:id/events', (c) => {
         await stream.writeSSE({
           id: msg.event.seq.toString(),
           event: 'mandate_event',
-          data: JSON.stringify(msg.event, (_k, v) =>
-            typeof v === 'bigint' ? v.toString() : v,
-          ),
+          data: JSON.stringify(toJson(MandateEventRecordSchema, msg.event)),
         });
       }
     }
