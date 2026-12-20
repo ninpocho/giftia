@@ -1,10 +1,16 @@
 /**
  * Cloudflare Email Routing Worker -> giftia `/api/email/inbound`
  *
+ * Uses `postal-mime` (zero-dependency MIME parser recommended by Cloudflare Email Workers)
+ * to decode real multipart/alternative, Base64, and Quoted-Printable replies from Gmail,
+ * iOS Mail, Outlook, and QQ Mail.
+ *
  * Environment secrets to configure in Cloudflare Workers:
  *   - GIFTIA_INBOUND_URL: https://giftia.yourdomain.com/api/email/inbound
  *   - EMAIL_INBOUND_SECRET: shared HMAC-SHA256 secret matching giftia's EMAIL_INBOUND_SECRET
  */
+
+import PostalMime from 'postal-mime';
 
 interface EmailMessage {
   readonly from: string;
@@ -31,10 +37,12 @@ async function hmacSha256Hex(secret: string, payload: string): Promise<string> {
   return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-function extractPlainText(rawEmail: string): string {
-  const splitIdx = rawEmail.search(/\r?\n\r?\n/);
-  if (splitIdx === -1) return rawEmail;
-  return rawEmail.slice(splitIdx).trim();
+function stripHtmlTags(html: string): string {
+  return html
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|li)>/gi, '\n')
+    .replace(/<[^>]+>/g, '')
+    .trim();
 }
 
 export default {
@@ -48,13 +56,17 @@ export default {
       return;
     }
 
-    const rawText = await new Response(message.raw).text();
+    const rawBuf = await new Response(message.raw).arrayBuffer();
+    const parsed = await new PostalMime().parse(rawBuf);
+    const textBody = parsed.text?.trim() || (parsed.html ? stripHtmlTags(parsed.html) : '');
+
     const payload = JSON.stringify({
-      messageId: message.headers.get('message-id') ?? `cf-${crypto.randomUUID()}`,
-      from: message.from,
+      messageId:
+        parsed.messageId || message.headers.get('message-id') || `cf-${crypto.randomUUID()}`,
+      from: parsed.from?.address || message.from,
       to: message.to,
-      subject: message.headers.get('subject') ?? '',
-      text: extractPlainText(rawText),
+      subject: parsed.subject || message.headers.get('subject') || '',
+      text: textBody,
       dkimVerified,
       spfVerified,
       receivedAt: new Date().toISOString(),

@@ -37,6 +37,14 @@ import {
   TrustLevel,
 } from 'yezelhlev';
 import {
+  clearOwnerSessionCookie,
+  isOwnerAuthenticated,
+  loadSecurityConfigFromEnv,
+  requireOwnerMiddleware,
+  setOwnerSessionCookie,
+  verifyOwnerToken,
+} from './auth.js';
+import {
   createEmailAdapterFromEnv,
   type DigestJsonShape,
   InboundSecurityError,
@@ -46,17 +54,12 @@ import {
 
 const PORT = Number(process.env.GIFTIA_PORT ?? 3001);
 const ORDO_BASE_URL = process.env.ORDO_BASE_URL ?? 'http://127.0.0.1:8080';
-const ORDO_TOKEN = process.env.ORDO_TOKEN ?? 'dev-giftia-token';
-const OWNER_EMAIL_ALLOWLIST = (process.env.OWNER_EMAIL_ALLOWLIST ?? 'owner@ninpocho.local')
-  .split(',')
-  .map((s) => s.trim())
-  .filter(Boolean);
-const EMAIL_INBOUND_SECRET = process.env.EMAIL_INBOUND_SECRET ?? 'dev-email-hmac-secret';
+const security = loadSecurityConfigFromEnv();
 const EMAIL_REPLY_DOMAIN = process.env.EMAIL_REPLY_DOMAIN?.trim() || undefined;
 const emailAdapter = createEmailAdapterFromEnv();
 
 const authInterceptor: Interceptor = (next) => async (req) => {
-  req.header.set('Authorization', `Bearer ${ORDO_TOKEN}`);
+  req.header.set('Authorization', `Bearer ${security.ordoToken}`);
   return next(req);
 };
 
@@ -83,6 +86,30 @@ app.onError((err, c) => {
 });
 
 app.get('/healthz', (c) => c.json({ ok: true, ordoBaseUrl: ORDO_BASE_URL }));
+
+// --- Owner Authentication (Session Cookie + Bearer Token) ---
+app.use('/api/*', requireOwnerMiddleware(security.adminToken));
+
+app.get('/api/auth/status', (c) => {
+  return c.json({
+    authenticated: isOwnerAuthenticated(c, security.adminToken),
+    devMode: security.devMode,
+  });
+});
+
+app.post('/api/auth/login', async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { token?: string };
+  if (!verifyOwnerToken(body.token, security.adminToken)) {
+    return c.json({ error: 'invalid owner admin token' }, 401);
+  }
+  setOwnerSessionCookie(c, security.adminToken);
+  return c.json({ authenticated: true });
+});
+
+app.post('/api/auth/logout', (c) => {
+  clearOwnerSessionCookie(c);
+  return c.json({ authenticated: false });
+});
 
 // --- Runners & OCO Budget ---
 app.get('/api/runners', async (c) => {
@@ -149,7 +176,7 @@ app.post('/api/mandates', async (c) => {
         repoUrl: body.repoUrl.trim(),
         baseRef: body.baseRef?.trim() || 'master',
         goalSummary: body.goalSummary.trim(),
-        allowPrCreation: body.allowPrCreation ?? true,
+        allowPrCreation: body.allowPrCreation ?? false,
         roleAssignments: [
           create(RoleAssignmentSchema, { role: 'coder', agentProfile: coderProfile }),
           create(RoleAssignmentSchema, { role: 'reviewer', agentProfile: reviewerProfile }),
@@ -264,7 +291,7 @@ app.get('/api/artifacts/:spoolId', async (c) => {
 // --- Email Digest Sending & HMAC-Guarded Inbound Reply Routing ---
 app.post('/api/email/digest/send', async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as { to?: string };
-  const recipient = body.to?.trim() || OWNER_EMAIL_ALLOWLIST[0];
+  const recipient = body.to?.trim() || security.ownerAllowlist[0];
   if (!recipient) {
     return c.json({ error: 'no recipient configured in body.to or OWNER_EMAIL_ALLOWLIST' }, 400);
   }
@@ -292,8 +319,8 @@ app.post('/api/email/inbound', async (c) => {
   const signature = c.req.header('x-giftia-signature');
 
   const verified = verifyAndParseInboundEmail(rawBody, signature, {
-    hmacSecret: EMAIL_INBOUND_SECRET,
-    ownerAllowlist: OWNER_EMAIL_ALLOWLIST,
+    hmacSecret: security.emailInboundSecret,
+    ownerAllowlist: security.ownerAllowlist,
   });
 
   const routeRes = await inboxClient.routeEmailReply({

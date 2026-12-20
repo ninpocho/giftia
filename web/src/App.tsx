@@ -104,6 +104,10 @@ function UnifiedDiffView({ diff }: { diff: string }) {
 
 export function App() {
   const [tab, setTab] = useState<Tab>('tasks');
+  const [authChecked, setAuthChecked] = useState(false);
+  const [authenticated, setAuthenticated] = useState(false);
+  const [loginToken, setLoginToken] = useState('');
+  const [loginError, setLoginError] = useState<string | null>(null);
   const [health, setHealth] = useState('checking...');
   const [banner, setBanner] = useState<string | null>(null);
 
@@ -134,6 +138,14 @@ export function App() {
 
   const refreshAll = useCallback(async () => {
     try {
+      const auth = await fetch('/api/auth/status').then((x) => x.json());
+      setAuthChecked(true);
+      if (!auth.authenticated) {
+        setAuthenticated(false);
+        return;
+      }
+      setAuthenticated(true);
+
       const [h, m, t, r, b] = await Promise.all([
         fetch('/healthz').then((x) => x.json()),
         fetch('/api/mandates').then((x) => x.json()),
@@ -151,6 +163,28 @@ export function App() {
       setHealth(`offline (${String(e)})`);
     }
   }, []);
+
+  const handleLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLoginError(null);
+    const res = await fetch('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: loginToken }),
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      setLoginError(data.error || `HTTP ${res.status}`);
+      return;
+    }
+    setLoginToken('');
+    await refreshAll();
+  };
+
+  const handleLogout = async () => {
+    await fetch('/api/auth/logout', { method: 'POST' });
+    setAuthenticated(false);
+  };
 
   useEffect(() => {
     void refreshAll();
@@ -193,7 +227,7 @@ export function App() {
           reviewerProfile,
           maxRounds,
           verificationCommands: verifyCmd.trim() ? [verifyCmd.trim()] : [],
-          allowPrCreation: true,
+          allowPrCreation: false,
         }),
       });
       const data = await res.json();
@@ -262,6 +296,40 @@ export function App() {
     await refreshAll();
   };
 
+  const hasOnlinePublishNode = runners.some(
+    (r) => r.online && (r.capabilities ?? []).includes('git.publish'),
+  );
+
+  if (authChecked && !authenticated) {
+    return (
+      <div className="mx-auto mt-24 max-w-md px-6">
+        <form
+          onSubmit={handleLogin}
+          className="space-y-4 rounded-xl border border-zinc-800 bg-zinc-900/80 p-6"
+        >
+          <h1 className="text-xl font-semibold">giftia 控制面登录</h1>
+          <p className="text-xs text-zinc-400">
+            请输入管理员口令（<code>GIFTIA_ADMIN_TOKEN</code>）以建立 HttpOnly Session。
+          </p>
+          <input
+            type="password"
+            value={loginToken}
+            onChange={(e) => setLoginToken(e.target.value)}
+            placeholder="GIFTIA_ADMIN_TOKEN"
+            className="w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100"
+          />
+          {loginError && <p className="text-xs text-rose-400">{loginError}</p>}
+          <button
+            type="submit"
+            className="w-full rounded-lg bg-zinc-100 px-4 py-2 text-sm font-semibold text-zinc-950 hover:bg-white"
+          >
+            登录
+          </button>
+        </form>
+      </div>
+    );
+  }
+
   return (
     <div className="mx-auto max-w-6xl px-6 py-8">
       <header className="mb-6 flex items-center justify-between border-b border-zinc-800 pb-4">
@@ -278,6 +346,13 @@ export function App() {
             className="rounded-md border border-zinc-700 px-3 py-1 text-xs text-zinc-300 hover:bg-zinc-800"
           >
             刷新
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleLogout()}
+            className="rounded-md border border-zinc-700 px-3 py-1 text-xs text-zinc-400 hover:bg-zinc-800"
+          >
+            退出
           </button>
           <span className="rounded-full border border-zinc-800 bg-zinc-900 px-3 py-1 text-xs text-zinc-300">
             {health}
@@ -546,10 +621,15 @@ export function App() {
                 {artifactText !== null && <UnifiedDiffView diff={artifactText} />}
 
                 <div className="space-y-3 border-t border-zinc-800 pt-4">
+                  {!hasOnlinePublishNode && (
+                    <div className="rounded-md border border-amber-800/80 bg-amber-950/40 px-3 py-2 text-xs text-amber-200">
+                      提示：当前无在线的 <code>git.publish</code> 节点；批准后 <code>CodePublish</code> 任务会排队等待具备写权限的节点上线认领。
+                    </div>
+                  )}
                   <input
                     value={approvalNote}
                     onChange={(e) => setApprovalNote(e.target.value)}
-                    placeholder="可选审批备注（会附带进 PR 说明）"
+                    placeholder="可选审批备注（会附带进提交说明）"
                     className="w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-sm text-zinc-100"
                   />
                   <div className="flex flex-wrap gap-2">
@@ -558,7 +638,7 @@ export function App() {
                       onClick={() => void handleApprove(selectedTriage.triageId, 'APPROVE_COMMIT')}
                       className="rounded-lg bg-emerald-500 px-4 py-2 text-sm font-semibold text-zinc-950 hover:bg-emerald-400"
                     >
-                      批准并派生 CodePublish PR
+                      批准并推送 agent 分支
                     </button>
                     <button
                       type="button"
